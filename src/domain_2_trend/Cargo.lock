@@ -2,6 +2,15 @@
 # It is not intended for manual editing.
 version = 4
 
-[[package]]
-name = "bear_fsm"
+[[package]
+name = "lolth_pipeline"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io/index"
+checksum = "8e9b8d4b8f3e4b7a8d9f8e3c1b4d2a9f7c6e5d4b3a2c1f0e9d8c7b6a5"
