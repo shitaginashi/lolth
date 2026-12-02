@@ -1,3 +1,4 @@
-//! Lolth's trend domain. The migrated Kuma analytical core is exposed here;
-//! data access and durable writes belong in separate orchestration adapters.
-pub mod kuma_engine;
+//! Lolth's pure domain contracts. I/O adapters and worker implementations are
+//! intentionally kept separate from planning and register state transitions.
+pub mod kuma;
+pub mod orchestrator;

@@ -1,97 +1,98 @@
 # Lolth — Pipeline Orchestrator and State Crawler
 
-Lolth is the bounded, deterministic DAG coordinator for the DS0P pipeline. **Moirai owns the clock and wake cadence; Lolth owns what happens during a tick.** Lolth crawls the depot and worker manifests, applies backpressure, invokes the stage owners in order, and moves validated artifacts between queue states.
+Lolth is the bounded DAG coordinator for the DS0P pipeline. **Moirai owns the clock, cadence, and global run lock; Lolth owns the work within one tick.** Lolth observes pipeline state, applies backpressure, orders domain workers, validates artifact contracts, and controls safe queue transitions. Worker-owned database and content logic stays in its worker domain.
 
-This README describes the **target contracts and current implementation status separately**. The pipeline has not completed a live run or an end-to-end run. Significant integration and verification work remains before an end-to-end attempt; the fact that a stage is described here does not mean it is implemented or production-ready.
+> **Status: not end-to-end ready.** No live post or complete end-to-end run has been verified. This is the intended architecture and contract map, not a claim that the runner or worker integrations are complete. Significant implementation and controlled testing remain before an end-to-end attempt.
 
-## System boundary
+## Pipeline boundaries
 
 ```text
-Moirai (schedule, lock, wake)
-  └─ Lolth (crawl state, backpressure, DAG, artifact lifecycle)
-       ├─ Sisyphus (harvest observations)
-       ├─ Kuma (status / project / emit; DB and precursor state)
+Moirai (schedule / lock / wake)
+  └─ Lolth (crawl state / backpressure / DAG / artifact lifecycle)
+       ├─ Sisyphus (harvest)
+       ├─ Kuma (status / project / emit; state and Bagua projection)
        ├─ Herald (precursor YAML → edit → audit → banked JSON)
-       └─ publish stage → Envoy (platform egress and receipts)
+       └─ publish stage → Envoy (external egress / receipts)
 ```
 
-Lolth coordinates workers; it does not absorb their domain logic.
+- **Moirai** schedules and wakes Lolth for a bounded tick.
+- **Lolth** makes orchestration decisions and manages pipeline artifact flow. It must not duplicate Kuma's database logic or perform network publishing itself.
+- **Sisyphus** owns harvesting.
+- **Kuma** owns read/write state and projection: it reads the harvest/taxonomy databases and required sidecars, projects observations, and emits Stage 1 precursor YAML.
+- **Herald** owns precursor hydration, content edits, `sancheck`/`prune` audits, and Stage 3 JSON banking.
+- **Envoy** owns external publishing, cadence and quotas, telemetry, receipts, and failed-payload quarantine. Lolth calls this final DAG step `publish` and delegates it to Envoy.
 
-| Component | Owns | Boundary with Lolth |
-| --- | --- | --- |
-| **Moirai** | Schedule, systemd/timer cadence, global run lock, and wake-up context | Starts Lolth for a bounded crawl tick. |
-| **Lolth** | Queue inspection, demand/backpressure decisions, stage ordering, subprocess contracts, artifact validation and atomic queue transitions | Does not directly access pipeline SQLite databases, edit content, read publishing credentials, or perform external network I/O. |
-| **Sisyphus** | Harvesting observations into the harvest store | Lolth orders a harvest and checks its result. |
-| **Kuma** | Pure R/W CLI over `harvester.db`, `taxonomy.db`, and required sidecars; reports status, projects observations, emits precursor artifacts | Lolth invokes `status`, `project`, and `emit`, parses structured manifests, and acts on reported artifacts. It does not duplicate Kuma's DB logic. |
-| **Herald** | Hydrates Stage 1 precursor YAML, edits it, audits it (`sancheck` / `prune`), and banks Stage 3 JSON | Lolth dispatches work, checks outputs/contracts, and promotes passing banked artifacts. |
-| **Envoy** | External publishing, cadence/quota enforcement, telemetry/receipts, and failure quarantine | Lolth's internal final stage is named **`publish`**; that stage invokes Envoy and interprets its exit status. “publish” is the pipeline stage, “Envoy” is the worker. |
+## Tick planning and worker order
 
-## One bounded Lolth crawl
+Lolth's conceptual bounded tick:
 
-A normal crawl is demand-driven and proceeds conceptually as follows:
+1. Crawl depot queues and manifests.
+2. If ready supply is below target, order a bounded Sisyphus harvest.
+3. Query Kuma `status`; if register-0 pending work exists, invoke `project`, then refresh status.
+4. If projected, emit-eligible observations exist, invoke Kuma `emit` with a bounded limit and optional axis/register filters.
+5. Dispatch emitted Stage 1 precursor YAML to Herald. Herald hydrates YAML, edits, audits, and banks JSON.
+6. Validate banked JSON and audit result, then atomically promote passing `3_<precursor-id>_<destination>.json` files from staging to `depot/ready`.
+7. Run the internal `publish` stage by invoking Envoy; interpret its exit code and receipts.
+8. Preserve source/precursor artifacts until an explicit consumed/retention policy permits cleanup.
 
-1. Inspect depot queue depth and artifact/manifest state.
-2. If supply is below the configured target, order Sisyphus to harvest.
-3. Ask Kuma for status. When eligible unprojected observations exist, order projection, then request emitted precursors only as needed. Kuma's stdout manifest is the contract; Lolth must not scrape log text or query the databases itself.
-4. Dispatch eligible Stage 1 precursors to Herald. Herald hydrates each precursor as YAML, applies the edit and audit steps, and banks a Stage 3 JSON artifact.
-5. Validate artifact names, structure, and audit outcome. Atomically promote only passing `3_<precursor-id>_<destination>.json` artifacts from staging to `depot/ready`.
-6. Invoke the internal `publish` stage, which delegates egress to Envoy. Track clean skips, dispatches, and failures according to worker exit codes and receipts.
-7. Preserve or clean up precursor artifacts only according to an explicit consumed/retained lifecycle rule; do not delete inputs merely because a downstream process was launched.
+This order is demand-driven. A fresh snapshot is required after each worker that changes state; a plan made from stale queue counts must not be treated as an execution guarantee. Dry-run must not mutate DB state, move/delete artifacts, or publish.
 
-Actual ordering, limits, retries, and skip behavior must follow the implemented CLI and worker contracts. A dry run must not publish or perform destructive artifact/database mutations.
+The pure planning contract currently lives in `src/domain_2_trend/src/orchestrator.rs`. It plans actions from supplied snapshots but does not yet execute subprocesses, implement retries, or perform file transitions.
 
-## Kuma register and projection contract
+## Kuma state/projection contract
 
 Kuma's ten buckets are numbered **0–9**:
 
-- **0** — pending/unprojected observations.
-- **1–8** — the eight legal Bagua registers, `1 = KUN` through `8 = QIAN`. These are the only legal values for a `--register` filter.
-- **9** — ineffable/failure outcome; it is a status bucket, not an emit-eligible Bagua register.
+- `0`: pending / not projected.
+- `1–8`: the eight legal Bagua registers (`1 = KUN`, `8 = QIAN`). These are the only legal values for an emit `--register` filter.
+- `9`: ineffable or failed projection. It is a status bucket, not emit-eligible.
 
-Kuma's documented CLI contract is:
+The migrated pure contract in `src/domain_2_trend/src/kuma.rs` defines these states, status counts by register and Sancai axis (`X`, `Y`, `Z`), a projection-policy boundary, and emit eligibility. It does **not** invent the still-unspecified scoring formulas or database schema.
 
-- `kuma status`: read-only counts by register and Sancai seed axis (`X`, `Y`, `Z`).
-- `kuma project`: evaluate pending register-0 observations, assign a Bagua register (1–8 or 9), and update the database state.
-- `kuma emit`: materialize projected observations as Stage 1 `1_<hyphenated-precursor-id>.yml` files and mark their source observations emitted.
+The worker CLI contract remains:
 
-Kuma uses `harvester.db`, `taxonomy.db`, and `sidecars/{kjv.yml,ds0p.yml,branding.yml}` under `--data-root`; emitted artifacts default to `depot/staging`. Its structured stdout manifest is the machine interface for Lolth. The normative flags, exit codes, manifest fields, dry-run rules, naming constraints, and output format are documented in [Kuma's CLI contract](https://github.com/shitaginashi/kuma/blob/main/kuma.md).
+- `kuma status`: read-only counts by register and axis.
+- `kuma project`: process register-0 pending observations, assign 1–8 or 9, and update state.
+- `kuma emit`: write `1_<hyphenated-precursor-id>.yml` files and mark source observations emitted.
 
-**Serialization is stage-specific:** `.yml` precursor and edit/state artifacts contain YAML, not JSON disguised with a YAML extension. JSON remains in use for presort where required and for Herald's banked Stage 3 payloads consumed by Envoy. Keep each filename, serialization, and schema aligned with its stage contract.
+See the [Kuma CLI contract](https://github.com/shitaginashi/kuma/blob/main/kuma.md) for arguments, limits, sidecar requirements, structured manifests, and exit codes. Lolth must parse the manifest, not log messages. The actual Kuma CLI and its DB adapter have not yet been migrated or verified here.
 
-## Artifact and queue conventions
+## Serialization and artifact rules
 
-- Stage 1 precursor: `1_<hyphenated-precursor-id>.yml` (YAML).
-- Herald edit/audit intermediates: YAML where the stage contract specifies `.yml`.
-- Stage 3 banked egress payload: `3_<precursor-id>_<destination>.json` (JSON); current Envoy naming expects lowercase `bs` or `ma`.
-- Queue areas are under the configured data root, conventionally `depot/staging`, `depot/ready`, `depot/dispatched`, and `depot/failed`.
-- Validate before promotion. Use an atomic rename within the same filesystem for staging-to-ready transitions, and retain failure reasons and hashes for audit/retry.
-- Precursor IDs use lowercase letters/digits and hyphens; underscores are not valid in the current egress naming contract.
+- `1_<precursor-id>.yml`: Stage 1 precursor, serialized as YAML.
+- Herald edit/state `.yml` files remain YAML.
+- `3_<precursor-id>_<destination>.json`: Stage 3 banked egress payload, serialized as JSON. Presort may also use JSON where its own contract requires it.
+- Current Envoy filename contract accepts lowercase `bs` or `ma`; precursor IDs are lowercase letters/digits joined by hyphens, with no underscores.
+- The Kuma `--out-dir` default is `depot/staging`; only validated and audited Stage 3 payloads enter `depot/ready`.
+- Promotion must be an atomic same-filesystem move. Record hashes and failure reasons; do not remove precursor inputs just because a worker was invoked.
 
-## Current implementation status
+## Migration status and roadblocks
 
-**No live post and no end-to-end pipeline run have been completed.** The README is an architecture/contract map, not a runbook claiming readiness.
+Both roadblocks are active; neither should be hidden by calling a scaffold “integrated.”
 
-What is present in this repository today:
+### Kuma → Lolth
 
-- Harvest and taxonomy SQL schemas.
-- A Rust trend scaffold and the migrated Kuma heuristic FSM core in `src/domain_2_trend/`.
-- A legacy/partial Python payload compiler in `src/domain_3_publish/` and its tests.
-- An early Lolth README/architecture contract.
+- **Migrated as pure contracts:** register 0–9 model, legal 1–8 emit filter, register/axis status counting, injected projection-policy seam, emit eligibility, and Kuma manifest data types.
+- **Not migrated:** actual Bagua/Sancai decision formulas, database schema/transactions, sidecar loading, `status/project/emit` executable, YAML artifact materialization, and structured manifest I/O. The current Kuma Rust/Python implementation is an older heuristic scaffold, not the documented behavior.
+- **Schema blocker:** Kuma's bridge refers to `t_obs`, `t_tgt`, `t_src`, and `t_seed`; Lolth's checked-in harvest schema defines `harvest_candidates`. These are not interchangeable. The owning schema/adapter contract must be migrated rather than guessed.
 
-What remains before an end-to-end attempt:
+### Lolth legacy architecture → orchestrator
 
-- Replace the old in-memory Kuma FSM integration assumption with the actual Kuma CLI contract, including the 0–9 register semantics and structured manifest parsing.
-- Resolve and test the harvest DB/schema boundary between Sisyphus/Kuma and Lolth's checked-in `harvest_candidates` schema; do not silently assume their schemas match.
-- Implement the Lolth crawler/DAG runner, backpressure rules, subprocess error handling, and safe artifact lifecycle.
-- Integrate and verify Herald's precursor YAML → edit → audit → bank JSON contract and Envoy's publish interface.
-- Validate real sidecars, schemas, filesystem permissions, queue transitions, dry-run behavior, retries, and telemetry in a controlled environment.
-- Run stage-level tests and a dry-run rehearsal before any live publishing; then perform an explicitly approved, bounded live test.
+- **Reworked at the contract/core level:** Lolth is defined as coordinator, not as the old three-domain “harvest/trend/publish engine.” Pure planning and Kuma state contracts now live separately from I/O.
+- **Not migrated:** deployable Lolth CLI, worker process adapters, fresh-state orchestration loop, robust retry/idempotency and recovery, Herald integration, secure Envoy handoff, atomic queue promotion, telemetry reconciliation, and end-to-end tests.
+- Existing `src/domain_3_publish/` code is a legacy payload compiler scaffold; it is not the canonical Herald or Envoy worker.
 
-The Rust heuristic vectors, thresholds, and coarse hexagram projection are still prototype behavior. They are **not** Kuma's specified 10-bucket/Bagua implementation, and must not be presented as such. The old compiler is not the canonical Herald or Envoy implementation.
+## Readiness gates before an end-to-end attempt
+
+1. Agree and implement the canonical harvest/taxonomy DB schemas and migration path.
+2. Port Kuma's actual projection policy and transaction semantics; test all ten states, axis filters, limits, dry-run, malformed IDs, and failure-to-9 behavior.
+3. Implement and test deterministic Kuma CLI manifests and exit-code handling.
+4. Implement Lolth's refresh-after-each-stage runner, bounded retries, idempotency, and crash recovery.
+5. Verify Herald's YAML → edit → audit → JSON contract and Envoy's ready-queue/receipt contract with fixtures.
+6. Exercise queue promotion, failure quarantine, and dry-run on an isolated data root.
+7. Complete a full no-network dry-run rehearsal and explicitly review its planned actions before any approved, bounded live test.
 
 ## Local checks
-
-From the repository root, the currently documented checks are:
 
 ```bash
 cargo test --manifest-path src/domain_2_trend/Cargo.toml
@@ -100,4 +101,4 @@ python -m py_compile src/domain_3_publish/publish_compiler.py
 sqlite3 :memory: < schemas/taxonomy_master.sql
 ```
 
-These checks cover only the checked-in scaffold and schemas; they do not prove worker integration, a successful end-to-end run, or live-publishing readiness.
+The Rust tests cover only pure contracts/planning; these checks do not prove DB compatibility, worker integration, end-to-end behavior, or live-publishing readiness.
