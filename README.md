@@ -34,3 +34,21 @@ python -m unittest discover -s tests -v
 python -m py_compile src/domain_3_publish/publish_compiler.py
 sqlite3 :memory: < schemas/taxonomy_master.sql
 ```
+lolth is the central DAG crawler and state-transition orchestrator of the DS0P pipeline. She sits directly beneath moirai (the clock/schedule trigger) and coordinates every worker stage in deterministic order—without ever executing platform network calls or storing raw database state herself.		
+Core Charter: What lolth Owns		
+End-to-End Crawl & DAG Sequencing: Wakes on moirai's signal, inspects queue depths and manifest state across /home/kuro/data/depot/, and drives stages in strict order: sisyphus (harvest) $\rightarrow$ kuma (project & emit) $\rightarrow$ herald (compile & audit) $\rightarrow$ publish (egress).		
+Demand-Driven Backpressure: Monitors depot/ready and depot/staging inventory against target queue depth so kuma emit only materializes new 1_<precursor-id>.yml precursors when banked supply drops below threshold.		
+Artifact Lifecycle & Atomic Queue Transitions: Promotes validated 3_<precursor-id>_(bs|ma).json files from depot/staging to depot/ready via atomic os.replace(), cleans up consumed 1_*.yml precursors, and quarantines rejected artifacts to depot/failed paired with .err.json diagnostic sidecars.		
+Contract & Manifest Enforcement: Parses kuma's stdout YAML manifests, verifies subprocess exit codes across all workers, and halts or quarantines on schema/naming drift before bad payloads reach publish.		
+Domain & Boundary Map		
+Domain	lolth (Orchestrator)	Neighboring Component Boundary
+Scheduling & Locking	Accepts tick context (--harvest, --dry-run) and executes one bounded crawl pass.	moirai owns systemd timers, moirai.lock, and global wake cadence.
+Ingestion & Register Projection	Orders sisyphus to harvest and kuma to classify PENDING observations or emit 1_<id>.yml.	kuma is pure R/W against harvester.db, taxonomy.db, and sidecars/—never invokes downstream tools.
+Compilation & Editorial Audit	Dispatches 1_<id>.yml precursors to herald and promotes passing 3_<id>_<XX>.json outputs to depot/ready.	herald owns text compilation, character-cap pruning, and post_audit (sancheck/prune).
+Egress, Cooldowns & Telemetry	Invokes publish at the end of each crawl and accepts 0 (posted), 11 (cadence hold), or 12 (empty queue) as clean exits.	publish owns `3__(bs
+Explicit Non-Responsibilities (Hard Guardrails)		
+No Direct SQLite R/W: lolth never queries or mutates harvester.db, taxonomy.db, or telemetry.db directly; all DB state flows through kuma manifests or publish exit codes.		
+No External Network I/O: lolth never reads api_credentials.yml or opens HTTP sockets to Bluesky or Mastodon.		
+No Content Mutation: lolth never edits post copy, rewrites hashtags, or alters kjv.yml / ds0p.yml / branding.yml sidecars—she only routes files and enforces contracts.		
+
+
