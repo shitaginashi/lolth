@@ -1,0 +1,3 @@
+- Added pure 10-bucket Bagua/Sancai projection logic from the supplied reference, including Y dampening, inner/outer trigrams, hex code/key, invalid/skipped/zero-energy register-9 handling, and unit tests.
+- Kept Kuma passive: no client registry, scheduler, polling, filesystem, or network code was added.
+- Did not implement DB mutations or a live CLI. Next phase is fixture review and projection-register migration design.
