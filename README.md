@@ -1,49 +1,49 @@
-# Lolth — Pipeline Orchestrator and State Crawler
+# Lolth — Pipeline Actor and Schedule Owner
 
-Lolth is the bounded DAG coordinator for the DS0P pipeline. **Moirai owns the clock, cadence, and global run lock; Lolth owns the work within one tick.** Lolth observes pipeline state, applies backpressure, orders domain workers, validates artifact contracts, and controls safe queue transitions. Worker-owned database and content logic stays in its worker domain.
+Lolth is the active pipeline actor. It owns client/source registration, schedule/cadence decisions, bounded DAG planning, pipeline-state crawling, and worker dispatch. **Moirai may provide a timer or process wakeup; Lolth decides what work is due and what to do next.**
 
-> **Status: not end-to-end ready.** No live post or complete end-to-end run has been verified. This is the intended architecture and contract map, not a claim that the runner or worker integrations are complete. Significant implementation and controlled testing remain before an end-to-end attempt.
+> **Not end-to-end ready.** No live post or complete end-to-end run has been verified. This is the current target architecture and implementation-status map, not a readiness claim.
 
-## Pipeline boundaries
+## Ownership map
 
 ```text
-Moirai (schedule / lock / wake)
-  └─ Lolth (crawl state / backpressure / one-action-at-a-time DAG / artifact lifecycle)
-       ├─ Sisyphus (harvest)
-       ├─ Kuma (status / project / emit; state and Bagua projection)
-       ├─ Herald (precursor YAML → edit → audit → banked JSON)
-       └─ publish stage → Envoy (external egress / receipts)
+Timer / host wake (optional Moirai)
+  └─ Lolth (registry + schedule + crawl + bounded DAG)
+       ├─ Sisyphus (invoked harvesting client)
+       ├─ Kuma (passive/receptive state & projection domain: status/project/emit)
+       ├─ Herald (precursor YAML → edit → audit → bank JSON)
+       └─ publish action → Envoy (external egress)
 ```
 
-Moirai's `schedule_contract.yml` is the schedule source of truth. It describes an 8-hour grid, with harvest baseline 8h, active/watch 4h, elevated-pressure 3h, and a hard minimum interval of 2h. Moirai supplies whether harvest is due; Lolth applies a bounded batch and does not poll more frequently just because the queue is low.
+- **Lolth acts.** It owns the client registry and schedule. It crawls state, chooses one bounded action, invokes the relevant worker, refreshes state, and replans.
+- **Sisyphus executes harvest requests** using the client set Lolth provides. It owns harvest mechanics, not pipeline scheduling.
+- **Kuma is Lolth's web:** passive/receptive, invoked only for explicit `status`, `project`, or `emit` requests. It owns Bagua projection behavior and its requested state writes. It does not register clients, poll sources, schedule work, or run autonomously.
+- **Herald** hydrates YAML precursors, edits, audits with `sancheck`/`prune`, and banks JSON payloads.
+- **Envoy** owns external publishing, cadence/quotas, telemetry, receipts, and quarantine. Lolth names the DAG stage `publish` and delegates it to Envoy.
 
-## Worker ownership
+## Schedule policy
 
-- **Lolth:** crawls depot and worker state; selects one bounded next action from a fresh snapshot; refreshes state after each mutating action; validates and moves artifacts.
-- **Sisyphus:** harvests observations.
-- **Kuma:** reads/writes harvest and taxonomy state; provides status, projects observations into Bagua registers, and emits Stage 1 precursor YAML.
-- **Herald:** hydrates precursor YAML, edits, runs `sancheck`/`prune` audits, and banks Stage 3 JSON.
-- **Envoy:** owns external publishing, cadence/quotas, telemetry, receipts, and failure quarantine. Lolth's final stage is called `publish` and delegates to Envoy.
+Lolth's schedule uses Moirai's `schedule_contract.yml` as a reference: baseline 8h; active/watch 4h; elevated pressure 3h; high-pressure minimum 2h. The pure cadence intervals are modeled in the Lolth planner; the production scheduler, durable last-run state, and rules for selecting a pressure class are not implemented. Queue depth alone does not override cadence. The host timer may wake Lolth but is not a second schedule authority.
 
-## Kuma register semantics
+## Kuma's ten register buckets
 
-Kuma's ten buckets are 0–9: `0` is pending/unprojected; `1–8` are legal Bagua registers (`1 = KUN`, `8 = QIAN`) and the only valid emit register filters; `9` is ineffable/failure and is never emit-eligible. Kuma's `status`, `project`, and `emit` CLI contract and structured manifests are specified in [kuma.md](https://github.com/shitaginashi/kuma/blob/main/kuma.md).
+- `0`: pending/unprojected.
+- `1–8`: legal Bagua projections and the only valid emit register filters (`1 = KUN`, `8 = QIAN`).
+- `9`: ineffable/failure, visible in status but never eligible for emit.
 
-YAML files (`1_*.yml` precursors and `.yml` edit/state artifacts) stay YAML. JSON remains in use for presort where specified and for Stage 3 banked egress payloads (`3_<precursor-id>_<destination>.json`). Kuma manifest output is structured data; Lolth consumes the manifest, not log strings. The full phase gates and Moirai schedule mapping are in [docs/ROLL_OUT.md](docs/ROLL_OUT.md).
+Kuma accepts requests; Lolth owns when to request them. Kuma's current source implementation is legacy heuristic scaffolding, not verified 10-bucket projection parity.
 
-## Current checkpoint and safety
+## Serialization and queues
 
-The repository currently contains pure Kuma register/manifest contracts and a pure one-action planning function. It does **not** contain the working DB adapter, actual Bagua/Sancai scoring policy, Kuma CLI, Lolth subprocess runner, or verified Herald/Envoy integration. The harvest schema mismatch remains unresolved (`t_obs`/`t_tgt`/`t_src`/`t_seed` versus Lolth's `harvest_candidates`). Legacy trend/compiler scaffolds remain until replacement parity is established.
+- `1_<hyphenated-precursor-id>.yml` and specified intermediate `.yml` artifacts are YAML.
+- Presort JSON and `3_<precursor-id>_<destination>.json` banked payloads remain JSON.
+- `depot/staging` is not publish-ready. Validate and atomically promote only passing banked JSON into `depot/ready`.
+- Envoy's current destination names are lowercase `bs` and `ma`; precursor IDs are lowercase, hyphenated, no underscores.
 
-No live post or complete end-to-end run has been verified. Follow the [Hydra phased rollout](docs/ROLL_OUT.md); do not attempt an end-to-end or live run until its readiness gates pass.
+## Current implementation and next gate
 
-## Local checks
+Phase 0 contracts adopt Sisyphus's `harvester.db` (`sources`, `seeds`, `targets`, `observations`) and explicitly separate Sisyphus observation status from Kuma's projection register. Old Kuma `t_*` table names are aliases, not separate DB tables.
 
-```bash
-cargo test --manifest-path src/domain_2_trend/Cargo.toml
-python -m unittest discover -s tests -v
-python -m py_compile src/domain_3_publish/publish_compiler.py
-sqlite3 :memory: < schemas/taxonomy_master.sql
-```
+Present in Lolth: pure register/manifest types and single-action planner with 8/4/3/2-hour cadence intervals. Still absent: actual Bagua/Sancai scoring, projection-register schema migration, Kuma's passive DB adapter/CLI, Lolth's persisted client registry and scheduler, worker adapters, and end-to-end tests. Legacy trend/compiler scaffolds remain non-production.
 
-These checks cover only local scaffolds; they do not prove DB compatibility, worker integration, end-to-end behavior, or live-publishing readiness.
+See [`docs/CONTRACTS.md`](docs/CONTRACTS.md) for frozen interfaces and [`docs/ROLL_OUT.md`](docs/ROLL_OUT.md) for Hydra phase gates. No live or complete end-to-end run has been verified.
