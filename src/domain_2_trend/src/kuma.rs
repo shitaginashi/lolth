@@ -2,14 +2,13 @@
 //!
 //! This module contains pure 10-bucket Bagua/Sancai projection rules and request
 //! contracts. It does not poll, schedule, register clients, access databases, or
-//! perform filesystem/network I/O. Lolth invokes it (or its future adapter) only
-//! in response to an explicit project request.
+//! perform filesystem/network I/O. Lolth invokes it only in response to an
+//! explicit project request.
 
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Register {
     Pending = 0,
@@ -48,8 +47,7 @@ impl Register {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Axis { X, Y, Z }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +74,7 @@ pub fn status_counts(observations: &[Observation]) -> RegisterCounts {
     RegisterCounts { by_register, by_axis }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProjectionResult {
     pub vector_id: String,
     pub inner_xyz: Option<[f64; 3]>,
@@ -100,11 +98,7 @@ fn valid_unit_float(value: f64) -> bool {
 
 fn to_yao_triple(xyz: [f64; 3], y_dampen: f64, threshold: f64) -> [u8; 3] {
     let y_eff = (xyz[1] * y_dampen).clamp(0.0, 1.0);
-    [
-        u8::from(xyz[0] >= threshold),
-        u8::from(y_eff >= threshold),
-        u8::from(xyz[2] >= threshold),
-    ]
+    [u8::from(xyz[0] >= threshold), u8::from(y_eff >= threshold), u8::from(xyz[2] >= threshold)]
 }
 
 fn bits_to_int(bits: [u8; 3]) -> u8 {
@@ -112,7 +106,6 @@ fn bits_to_int(bits: [u8; 3]) -> u8 {
 }
 
 fn bits_to_register(bits: [u8; 3]) -> Register {
-    // The bit tuple is produced internally and therefore consists only of 0/1.
     Register::from_u8(bits_to_int(bits) + 1).expect("three binary yao bits map to Bagua 1..=8")
 }
 
@@ -130,17 +123,10 @@ pub fn project_10bucket(
     evaluated: bool,
 ) -> ProjectionResult {
     let mut result = ProjectionResult {
-        vector_id: vector_id.into(),
-        inner_xyz,
-        outer_heat_xyz,
-        bucket: Register::Pending,
-        reason: "unevaluated".into(),
-        inner_yao: None,
-        outer_yao: None,
-        inner_reg: None,
-        outer_reg: None,
-        hex_code: None,
-        hex_key: None,
+        vector_id: vector_id.into(), inner_xyz, outer_heat_xyz,
+        bucket: Register::Pending, reason: "unevaluated".into(),
+        inner_yao: None, outer_yao: None, inner_reg: None, outer_reg: None,
+        hex_code: None, hex_key: None,
     };
 
     if !evaluated {
@@ -165,7 +151,6 @@ pub fn project_10bucket(
         result.reason = "fail:invalid_outer_heat_xyz".into();
         return result;
     }
-
     if inner.iter().sum::<f64>() == 0.0 && outer.iter().sum::<f64>() == 0.0 {
         result.bucket = Register::IneffableOrFailure;
         result.reason = "ineffable:zero_energy_all_axes".into();
@@ -185,14 +170,11 @@ pub fn project_10bucket(
     result.inner_reg = Some(inner_reg);
     result.outer_reg = Some(outer_reg);
     result.hex_code = Some(hex_code);
-    result.hex_key = Some(format!(
-        "0x{hex_code:02x}[o:{}/i:{}]",
-        BAGUA_NAMES[outer_reg as usize], BAGUA_NAMES[inner_reg as usize]
-    ));
+    result.hex_key = Some(format!("0x{hex_code:02x}[o:{}/i:{}]", BAGUA_NAMES[outer_reg as usize], BAGUA_NAMES[inner_reg as usize]));
     result
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactManifest {
     pub precursor_id: String,
     pub filename: String,
@@ -203,7 +185,7 @@ pub struct ArtifactManifest {
     pub source_obs_ids: Vec<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmitManifest {
     pub manifest_version: String,
     pub command: String,
@@ -214,7 +196,7 @@ pub struct EmitManifest {
     pub errors: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbState {
     pub pending_before: usize,
     pub pending_after: usize,
@@ -249,11 +231,7 @@ pub trait ProjectionPolicy {
     fn assign_bagua_register(&self, observation: &Observation) -> Result<u8, ()>;
 }
 
-pub fn project_pending<P: ProjectionPolicy>(
-    observations: &mut [Observation],
-    policy: &P,
-    axis_filter: Option<Axis>,
-) -> Result<usize, ContractError> {
+pub fn project_pending<P: ProjectionPolicy>(observations: &mut [Observation], policy: &P, axis_filter: Option<Axis>) -> Result<usize, ContractError> {
     let mut projected = 0;
     for observation in observations.iter_mut().filter(|o| o.register == Register::Pending && axis_filter.map_or(true, |axis| o.axis == axis)) {
         observation.register = match policy.assign_bagua_register(observation) {
@@ -266,24 +244,16 @@ pub fn project_pending<P: ProjectionPolicy>(
     Ok(projected)
 }
 
-pub fn eligible_for_emit<'a>(
-    observations: &'a [Observation],
-    limit: usize,
-    register_filter: Option<u8>,
-    axis_filter: Option<Axis>,
-) -> Result<Vec<&'a Observation>, ContractError> {
+pub fn eligible_for_emit<'a>(observations: &'a [Observation], limit: usize, register_filter: Option<u8>, axis_filter: Option<Axis>) -> Result<Vec<&'a Observation>, ContractError> {
     if limit == 0 { return Err(ContractError::InvalidLimit); }
     let selected_register = register_filter.map(Register::parse_emit_filter).transpose()?;
-    Ok(observations.iter().filter(|o| {
-        o.register.is_emit_eligible()
-            && selected_register.map_or(true, |r| o.register == r)
-            && axis_filter.map_or(true, |axis| o.axis == axis)
-    }).take(limit).collect())
+    Ok(observations.iter().filter(|o| o.register.is_emit_eligible()
+        && selected_register.map_or(true, |r| o.register == r)
+        && axis_filter.map_or(true, |axis| o.axis == axis)).take(limit).collect())
 }
 
 pub fn valid_precursor_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+    !value.is_empty() && value.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -307,9 +277,20 @@ mod tests {
     }
 
     #[test]
+    fn all_eight_bitmasks_map_to_the_specified_registers() {
+        for value in 0..8u8 {
+            let bits = [(value >> 2) & 1, (value >> 1) & 1, value & 1];
+            let xyz = bits.map(f64::from);
+            let result = project_10bucket("mask", Some(xyz), Some([1.0; 3]), 1.0, 0.5, true);
+            assert_eq!(result.bucket as u8, value + 1, "bits={bits:?}");
+            assert_eq!(result.inner_yao, Some(bits));
+        }
+    }
+
+    #[test]
     fn projection_uses_inner_bagua_and_outer_heat_in_hex_key() {
         let result = project_10bucket("v1", Some([0.7, 0.0, 0.7]), Some([0.0, 0.0, 0.0]), 0.25, 0.5, true);
-        assert_eq!(result.bucket, Register::Bagua6); // (1,0,1) => LI
+        assert_eq!(result.bucket, Register::Bagua6);
         assert_eq!(result.inner_yao, Some([1, 0, 1]));
         assert_eq!(result.outer_yao, Some([0, 0, 0]));
         assert_eq!(result.outer_reg, Some(Register::Bagua1));
@@ -319,18 +300,18 @@ mod tests {
 
     #[test]
     fn projection_y_dampening_is_applied_before_threshold() {
-        let result = project_10bucket("y", Some([0.0, 1.0, 0.0]), None, 0.25, 0.5, true);
-        assert_eq!(result.bucket, Register::Bagua1);
+        let dampened = project_10bucket("y", Some([0.0, 1.0, 0.0]), None, 0.25, 0.5, true);
+        assert_eq!(dampened.bucket, Register::Bagua1);
         let undampened = project_10bucket("y", Some([0.0, 1.0, 0.0]), None, 1.0, 0.5, true);
         assert_eq!(undampened.bucket, Register::Bagua3);
     }
 
     #[test]
     fn unevaluated_invalid_and_degenerate_values_map_to_nine() {
-        assert_eq!(project_10bucket("skip", Some([0.2, 0.2, 0.2]), None, 0.25, 0.5, false).bucket, Register::IneffableOrFailure);
+        assert_eq!(project_10bucket("skip", Some([0.2; 3]), None, 0.25, 0.5, false).bucket, Register::IneffableOrFailure);
         assert_eq!(project_10bucket("missing", None, None, 0.25, 0.5, true).reason, "fail:invalid_inner_xyz");
         assert_eq!(project_10bucket("bad", Some([f64::NAN, 0.0, 0.0]), None, 0.25, 0.5, true).bucket, Register::IneffableOrFailure);
-        assert_eq!(project_10bucket("bad-outer", Some([0.2, 0.2, 0.2]), Some([0.0, f64::INFINITY, 0.0]), 0.25, 0.5, true).reason, "fail:invalid_outer_heat_xyz");
+        assert_eq!(project_10bucket("bad-outer", Some([0.2; 3]), Some([0.0, f64::INFINITY, 0.0]), 0.25, 0.5, true).reason, "fail:invalid_outer_heat_xyz");
         assert_eq!(project_10bucket("zero", Some([0.0; 3]), None, 0.25, 0.5, true).reason, "ineffable:zero_energy_all_axes");
     }
 
